@@ -4,11 +4,7 @@ import path from 'node:path';
 import process from 'node:process';
 
 import { WAFFO_DOCS_URL } from './constants.js';
-import type {
-  CliOptions,
-  PaymentProvider,
-  RuntimeConfig,
-} from './types.js';
+import type { CliOptions, PaymentProvider, RuntimeConfig } from './types.js';
 import {
   normalizeDomain,
   normalizeSlug,
@@ -16,10 +12,7 @@ import {
   validateGithubRepo,
   validateSlug,
 } from './validators.js';
-import {
-  WAFFO_TEMPLATE_PRODUCTS,
-  waffoStoreNameForProject,
-} from './waffo.js';
+import { WAFFO_TEMPLATE_PRODUCTS, waffoStoreNameForProject } from './waffo.js';
 
 export async function configureSetup(
   options: CliOptions,
@@ -55,7 +48,10 @@ async function promptForMissingOptions(
     nextConfig = applyProjectName(config, await askProjectName(rl));
   }
   if (!options.githubRepo) {
-    githubRepo = getDefaultGithubRepo(nextConfig.projectName, nextConfig.githubRepo);
+    githubRepo = getDefaultGithubRepo(
+      nextConfig.projectName,
+      nextConfig.githubRepo
+    );
   }
 
   let paymentProvider: PaymentProvider = nextConfig.paymentProvider;
@@ -93,6 +89,34 @@ async function promptForMissingOptions(
     }
   }
 
+  if (domain && !options.emailSending) {
+    const answer = await rl.question(
+      'Enable Cloudflare Email Sending for this domain (Workers Paid, adds DNS records)? [y/N]: '
+    );
+    nextConfig = {
+      ...nextConfig,
+      emailSending: /^y(es)?$/i.test(answer.trim()),
+    };
+  }
+
+  if (domain && !options.emailForwardTo && !nextConfig.emailForwardTo) {
+    console.log(
+      'Optional catch-all forwarding requires a Cloudflare zone apex domain and an already verified destination. Existing address rules take priority; subdomains do not support catch-all.'
+    );
+    while (true) {
+      const destination = (await rl.question(
+        `Forward *@${domain} to which verified email address? (Enter to skip): `
+      )).trim();
+      if (!destination) break;
+      if (!/^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(destination)) {
+        console.log('Enter a valid destination email address, or press Enter to skip.');
+        continue;
+      }
+      nextConfig = { ...nextConfig, emailForwardTo: destination };
+      break;
+    }
+  }
+
   const d1DatabaseName = await askResourceName(
     rl,
     'D1 database',
@@ -124,7 +148,10 @@ async function promptForMissingOptions(
 }
 
 function requireWaffoCredentials(): void {
-  if (!process.env.WAFFO_MERCHANT_ID?.trim() || !process.env.WAFFO_PRIVATE_KEY) {
+  if (
+    !process.env.WAFFO_MERCHANT_ID?.trim() ||
+    !process.env.WAFFO_PRIVATE_KEY
+  ) {
     throw new Error(
       [
         'WAFFO_MERCHANT_ID and WAFFO_PRIVATE_KEY are required for Waffo payment.',
@@ -224,6 +251,15 @@ async function confirmSetup(
   console.log(`  KV namespace: ${config.kvNamespaceName}`);
   console.log(
     `  Domain: ${config.domain || '(none; workers.dev fallback after deploy)'}`
+  );
+  console.log(
+    `  Email Sending: ${config.emailSending ? config.domain : '(skip)'}`
+  );
+  console.log(
+    `  Email catch-all: ${config.emailForwardTo ? `*@${config.domain} → ${config.emailForwardTo}` : '(skip)'}`
+  );
+  console.log(
+    `  Provider test email: ${config.emailTestTo || '(skip; no message sent)'}`
   );
   console.log(`  GitHub repo: ${config.githubRepo}`);
   if (config.paymentProvider === 'waffo') {

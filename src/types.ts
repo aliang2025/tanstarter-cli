@@ -14,6 +14,9 @@ export interface CliOptions {
   projectName: string;
   targetDir: string;
   domain: string;
+  emailSending?: boolean;
+  emailForwardTo?: string;
+  emailTestTo?: string;
   githubRepo?: string;
   payment?: PaymentProvider;
   acceptDefaults: boolean;
@@ -24,8 +27,14 @@ export interface RuntimeConfig {
   projectName: string;
   targetDir: string;
   domain: string;
+  emailSending?: boolean;
+  emailForwardTo?: string;
+  emailTestTo?: string;
   githubRepo: string;
   githubRepoUrl?: string;
+  initialCommitSha?: string;
+  githubDeployment?: GithubDeployment;
+  emailTestResult?: EmailTestResult;
   deploymentUrl?: string;
   cloudflareAccountId: string;
   cloudflareApiToken: string;
@@ -44,33 +53,23 @@ export interface RuntimeConfig {
   waffoWebhookId: string;
 }
 
+export interface GithubDeployment {
+  headSha: string;
+  url: string;
+  status: string;
+  conclusion: string | null;
+}
+
+export interface EmailTestResult {
+  to: string;
+  from: string;
+  status: 'accepted' | 'queued' | 'failed' | 'unknown';
+}
+
 export interface SetupState {
   completedSteps: string[];
   config: RuntimeConfig;
   updatedAt: string;
-}
-
-export interface WranglerConfig {
-  [key: string]: unknown;
-  name?: string;
-  routes?: Array<{
-    pattern: string;
-    custom_domain: boolean;
-  }>;
-  d1_databases?: Array<{
-    binding: string;
-    database_name: string;
-    database_id: string;
-    migrations_dir?: string;
-  }>;
-  r2_buckets?: Array<{
-    binding: string;
-    bucket_name: string;
-  }>;
-  kv_namespaces?: Array<{
-    binding: string;
-    id: string;
-  }>;
 }
 
 export interface CommandResult {

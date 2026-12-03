@@ -8,18 +8,26 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from './args.js';
 import {
   cloudflareAuth,
+  applyD1Migrations,
+  enableEmailSending,
+  configureEmailForwarding,
   createD1,
   createKV,
   createR2,
   ensureWorkerCustomDomain,
 } from './cloudflare.js';
 import {
-  runCommandAndEcho,
+  runCommand,
   runInherited,
   runInheritedNonInteractive,
 } from './commands.js';
 import { createConfig } from './config.js';
-import { getPublicBaseUrl, verifyPublicDeployment } from './deployment.js';
+import {
+  deployWithSecrets,
+  getPublicBaseUrl,
+  parseDeploymentUrl,
+  verifyPublicDeployment,
+} from './deployment.js';
 import { deleteProject } from './delete.js';
 import { ensureEnvFiles } from './env.js';
 import {
@@ -28,9 +36,13 @@ import {
   cloneTemplate,
   initializeGit,
 } from './git.js';
-import { preflight } from './preflight.js';
+import { assertNodeVersion, preflight } from './preflight.js';
 import { configureSetup } from './prompt.js';
+import { configureWebsiteMail } from './website.js';
+import { sendTestEmail } from './email-test.js';
+import { verifyGithubDeployment } from './github-deployment.js';
 import {
+  applyEmailOptions,
   markCompleted,
   readExistingState,
   readState,
@@ -38,13 +50,20 @@ import {
 } from './state.js';
 import {
   printCompletedStep,
+  printFailedStep,
+  printResumedStep,
+  printEmailTestResult,
+  stepResultDetails,
   printFinalSummary,
   printStep,
   printWelcomeBanner,
 } from './output.js';
 import { updatePackageName } from './template.js';
 import type { SetupState } from './types.js';
-import { writeWranglerConfig } from './wrangler-config.js';
+import {
+  assertCloudflareProject,
+  writeCloudflareConfig,
+} from './cloudflare-config.js';
 import {
   addWaffoWebhook,
   createWaffoStore,
@@ -53,11 +72,13 @@ import {
   verifyWaffoWebhookEndpoint,
 } from './waffo.js';
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2));
+  assertNodeVersion();
 
   if (options.command === 'delete') {
     const state = readExistingState(options.targetDir);
+    assertCloudflareProject(options.targetDir);
     await deleteProject(options, state.config);
     return;
   }
@@ -74,6 +95,11 @@ async function main(): Promise<void> {
         updatedAt: new Date().toISOString(),
       };
 
+  if (options.resume && state.completedSteps.includes('clone-template')) {
+    assertCloudflareProject(state.config.targetDir);
+  }
+  state = applyEmailOptions(state, options);
+
   const steps: Array<{
     id: string;
     title: string;
@@ -84,6 +110,7 @@ async function main(): Promise<void> {
       title: 'Clone TanStarter template',
       run: () => {
         cloneTemplate(state.config.targetDir, options.resume);
+        assertCloudflareProject(state.config.targetDir);
         // Persist the user's choices as soon as the project directory exists,
         // so a later failure can always be resumed without re-prompting.
         state = writeState(state.config.targetDir, state);
@@ -103,6 +130,11 @@ async function main(): Promise<void> {
       id: 'cloudflare-auth',
       title: 'Verify Cloudflare authentication',
       run: () => cloudflareAuth(state.config),
+    },
+    {
+      id: 'enable-email-sending',
+      title: 'Onboard domain for Cloudflare Email Sending',
+      run: () => enableEmailSending(state.config),
     },
     {
       id: 'waffo-create-store',
@@ -127,10 +159,7 @@ async function main(): Promise<void> {
         if (state.config.paymentProvider !== 'waffo') return;
         for (const product of WAFFO_TEMPLATE_PRODUCTS) {
           if (state.config.waffoProductIds[product.slot]) continue;
-          const productId = await createWaffoProduct(
-            state.config,
-            product
-          );
+          const productId = await createWaffoProduct(state.config, product);
           state = writeState(state.config.targetDir, {
             ...state,
             config: {
@@ -173,11 +202,38 @@ async function main(): Promise<void> {
     },
     {
       id: 'write-config',
-      title: 'Write Wrangler and environment files',
+      title: 'Write Cloudflare and environment files',
       run: () => {
-        writeWranglerConfig(state.config);
+        writeCloudflareConfig(state.config);
         ensureEnvFiles(state.config);
         updatePackageName(state.config);
+      },
+    },
+    {
+      id: 'configure-website-mail',
+      title: 'Configure application mail sender and support address',
+      run: () => {
+        // Older completed initializations must deploy and push this new config.
+        // Persist invalidation first so interruption cannot leave stale success.
+        const rerun = new Set([
+          'deploy',
+          'sync-worker-secrets',
+          'verify-public-deployment',
+          'commit-and-push',
+          'verify-github-deployment',
+          'verify-final-deployment',
+        ]);
+        const config = { ...state.config };
+        delete config.initialCommitSha;
+        delete config.githubDeployment;
+        state = writeState(state.config.targetDir, {
+          ...state,
+          completedSteps: state.completedSteps.filter(
+            (step) => !rerun.has(step)
+          ),
+          config,
+        });
+        configureWebsiteMail(state.config);
       },
     },
     {
@@ -188,22 +244,12 @@ async function main(): Promise<void> {
     {
       id: 'db-migrate-local',
       title: 'Apply local database migrations',
-      run: () =>
-        runInheritedNonInteractive(
-          'pnpm',
-          ['run', 'db:migrate:local'],
-          state.config
-        ),
+      run: () => applyD1Migrations(state.config, true),
     },
     {
       id: 'db-migrate-remote',
       title: 'Apply remote database migrations',
-      run: () =>
-        runInheritedNonInteractive(
-          'pnpm',
-          ['run', 'db:migrate:remote'],
-          state.config
-        ),
+      run: () => applyD1Migrations(state.config, false),
     },
     {
       id: 'deploy',
@@ -213,11 +259,7 @@ async function main(): Promise<void> {
         // Reconcile the production env file before every deployment so the
         // public base URL and generated payment variables are current.
         ensureEnvFiles(state.config);
-        const result = runCommandAndEcho(
-          'pnpm',
-          ['run', 'deploy', '--', '--keep-vars'],
-          state.config
-        );
+        const result = deployWithSecrets(state.config);
         const deploymentUrl = parseDeploymentUrl(
           `${result.stdout}\n${result.stderr}`
         );
@@ -229,17 +271,13 @@ async function main(): Promise<void> {
           ensureEnvFiles(state.config);
 
           // Without a custom domain, Vite cannot know the workers.dev URL
-          // until Wrangler has deployed once. Rebuild after writing the
+          // until Cloudflare CLI has deployed once. Rebuild after writing the
           // discovered public URL so auth/callback/payment URLs are correct.
           if (!state.config.domain && !hadDeploymentUrl) {
             console.log(
               '\nworkers.dev URL discovered; rebuilding with the public production base URL.'
             );
-            runCommandAndEcho(
-              'pnpm',
-              ['run', 'deploy', '--', '--keep-vars'],
-              state.config
-            );
+            deployWithSecrets(state.config);
           }
         }
       },
@@ -313,43 +351,181 @@ async function main(): Promise<void> {
     {
       id: 'commit-and-push',
       title: 'Commit and push initial project',
-      run: () => commitAndPush(state.config),
+      run: () => {
+        // Generated TypeScript must pass the template's read-only CI formatter.
+        runInheritedNonInteractive(
+          'pnpm',
+          [
+            'exec',
+            'biome',
+            'format',
+            '--write',
+            'cloudflare.config.ts',
+            ...(state.config.emailSending ? ['src/config/website.ts'] : []),
+          ],
+          state.config
+        );
+        commitAndPush(state.config);
+        const config = {
+          ...state.config,
+          initialCommitSha: runCommand(
+            'git',
+            ['rev-parse', 'HEAD'],
+            state.config
+          ).stdout.trim(),
+        };
+        delete config.githubDeployment;
+        state = writeState(state.config.targetDir, { ...state, config });
+      },
+    },
+    {
+      id: 'verify-github-deployment',
+      title: 'Confirm initialization commit GitHub Actions deployment',
+      run: async () => {
+        if (!state.config.initialCommitSha) {
+          state = writeState(state.config.targetDir, {
+            ...state,
+            config: {
+              ...state.config,
+              initialCommitSha: runCommand(
+                'git',
+                ['rev-parse', 'HEAD'],
+                state.config
+              ).stdout.trim(),
+            },
+          });
+        }
+        await verifyGithubDeployment(state.config, {
+          onRun: (githubDeployment) => {
+            state = writeState(state.config.targetDir, {
+              ...state,
+              config: { ...state.config, githubDeployment },
+            });
+          },
+        });
+      },
+    },
+    {
+      id: 'verify-final-deployment',
+      title: 'Verify public URL after GitHub Actions deployment',
+      run: () => verifyPublicDeployment(state.config),
     },
   ];
 
   if (!state.completedSteps.includes('preflight')) {
     printStep(1, undefined, 'Check local tools and credentials');
-    preflight(state.config);
+    try {
+      preflight(state.config);
+    } catch (error) {
+      printFailedStep('Check local tools and credentials');
+      throw error;
+    }
     state = markCompletedInMemory(state, 'preflight');
     printCompletedStep('Check local tools and credentials');
   } else {
-    console.log('✅ Check local tools and credentials already completed');
+    printResumedStep('Check local tools and credentials');
   }
 
   printStep(2, undefined, 'Review project and setup options');
-  state = {
-    ...state,
-    config: await configureSetup(options, state.config),
-  };
+  try {
+    state = {
+      ...state,
+      config: await configureSetup(options, state.config),
+    };
+    if (state.config.emailTestTo && !state.config.emailSending) {
+      throw new Error(
+        '--email-test-to requires Cloudflare Email Sending; pass --email-sending with a custom domain.'
+      );
+    }
+  } catch (error) {
+    printFailedStep('Review project and setup options');
+    throw error;
+  }
   printCompletedStep('Review project and setup options');
 
   const activeSteps = steps.filter((step) =>
     shouldIncludeStep(step.id, state.config)
   );
-  const totalSteps = activeSteps.length + 2;
+  const optionalStepCount =
+    Number(Boolean(state.config.emailForwardTo)) +
+    Number(Boolean(state.config.emailTestTo));
+  const totalSteps = activeSteps.length + 2 + optionalStepCount;
 
   for (const [index, step] of activeSteps.entries()) {
     if (state.completedSteps.includes(step.id)) {
-      console.log(`✅ ${step.title} already completed`);
+      printResumedStep(step.title, stepResultDetails(step.id, state.config));
       continue;
     }
 
     printStep(index + 3, totalSteps, step.title);
-    await step.run();
-    state = markCompleted(state.config.targetDir, state, step.id);
-    printCompletedStep(step.title);
+    try {
+      await step.run();
+      state = markCompleted(state.config.targetDir, state, step.id);
+    } catch (error) {
+      printFailedStep(step.title);
+      throw error;
+    }
+    printCompletedStep(step.title, stepResultDetails(step.id, state.config));
   }
 
+  let optionalStepIndex = activeSteps.length + 2;
+  if (state.config.emailForwardTo) {
+    const title = 'Configure optional email catch-all forwarding';
+    optionalStepIndex += 1;
+    if (state.completedSteps.includes('configure-email-catch-all')) {
+      printResumedStep(
+        title,
+        stepResultDetails('configure-email-catch-all', state.config)
+      );
+    } else {
+      printStep(optionalStepIndex, totalSteps, title);
+      if (await configureEmailForwarding(state.config)) {
+        state = markCompleted(
+          state.config.targetDir,
+          state,
+          'configure-email-catch-all'
+        );
+        printCompletedStep(
+          title,
+          stepResultDetails('configure-email-catch-all', state.config)
+        );
+      } else {
+        printFailedStep(title);
+        console.warn(
+          '   Forwarding is not confirmed; initialization will continue. Review the warning above.'
+        );
+      }
+    }
+  }
+
+  if (state.config.emailTestTo) {
+    optionalStepIndex += 1;
+    if (state.completedSteps.includes('test-email')) {
+      console.log(
+        '⏭ Provider test email already attempted; skipped on resume to avoid duplicate sending.'
+      );
+    } else {
+      printStep(optionalStepIndex, totalSteps, 'Send provider test email');
+      // Record the attempt before sending: a crash or timeout must not cause an
+      // unsolicited duplicate on resume. An explicit --email-test-to opts in again.
+      state = markCompleted(state.config.targetDir, state, 'test-email');
+      console.log(
+        `Sending one provider test email to ${state.config.emailTestTo}.`
+      );
+      try {
+        const emailTestResult = await sendTestEmail(state.config);
+        state = writeState(state.config.targetDir, {
+          ...state,
+          config: { ...state.config, emailTestResult },
+        });
+      } catch {
+        console.warn(
+          'Could not perform the email test; verify application mail configuration and explicitly request another test when ready.'
+        );
+      }
+    }
+    printEmailTestResult(state.config);
+  }
   printFinalSummary(state.config);
 }
 
@@ -357,6 +533,8 @@ function shouldIncludeStep(
   stepId: string,
   config: SetupState['config']
 ): boolean {
+  if (stepId === 'enable-email-sending' || stepId === 'configure-website-mail')
+    return Boolean(config.emailSending);
   if (stepId.startsWith('waffo-')) {
     return config.paymentProvider === 'waffo';
   }
@@ -373,11 +551,7 @@ if (isCliEntrypoint(process.argv[1], import.meta.url)) {
   main().catch((error) => {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`\nTanStarter CLI failed:\n${message}`);
-    if (
-      process.argv
-        .slice(2)
-        .some((arg) => arg === 'delete')
-    ) {
+    if (process.argv.slice(2).some((arg) => arg === 'delete')) {
       console.error(
         '\nCheck the project name and local state file, then rerun delete.'
       );
@@ -400,12 +574,6 @@ export function isCliEntrypoint(
   } catch {
     return path.resolve(argvPath) === path.resolve(modulePath);
   }
-}
-
-function parseDeploymentUrl(output: string): string | undefined {
-  return output
-    .match(/https:\/\/[^\s)]+/g)
-    ?.find((url) => url.includes('.workers.dev'));
 }
 
 function markCompletedInMemory(state: SetupState, step: string): SetupState {

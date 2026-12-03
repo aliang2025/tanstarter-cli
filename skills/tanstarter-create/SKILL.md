@@ -22,7 +22,7 @@ The CLI defaults D1, R2, KV, and Worker names to the project name; derives the G
 
 Verify these without printing secret values:
 
-- Node.js 20+, `pnpm`, `git`, and authenticated GitHub CLI (`gh`). The CLI can install missing `pnpm`, `git`, or `gh` when a supported package manager is available.
+- Node.js matching the template (`^22.23.0 || ^24.22.0 || >=26.12.0`), `pnpm`, `git`, and authenticated GitHub CLI (`gh`). The CLI can install missing `pnpm`, `git`, or `gh` when a supported package manager is available. The template supplies Cloudflare CLI (`cf`) as a project dependency and uses `cloudflare.config.ts`.
 - `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` are set in the invoking shell.
 - For Waffo, `WAFFO_MERCHANT_ID` and `WAFFO_PRIVATE_KEY` are also set. The CLI provisions Waffo in test mode only.
 
@@ -69,7 +69,9 @@ tanstarter create my-app \
 
 For a checkout that supports Waffo, add `--payment waffo`. That flow creates the template's Waffo store, products, and webhook after public deployment is reachable.
 
-Report the actual created directory, deployment URL, repository URL, and which verification steps completed. Distinguish local CLI completion from testing real payment checkout flows.
+Report the actual created directory, deployment URL, repository URL, and which verification steps completed. The CLI confirms the initialization commit's `deploy.yml` push run and reports its URL; after a failed run, fix the problem and rerun the workflow before resuming. Keep the final response concise and do not append a feature acceptance report.
+
+When the user requests Cloudflare Email Sending, use `--email-sending` with their custom domain. This also configures application mail and replaces empty/template-default sender and support addresses. A custom sender must match the onboarded domain. Only pass `--email-test-to <email>` when the user explicitly requests a test and supplies the destination. It sends one direct provider test, not an application signup/reset test. Plain resume does not resend; explicitly passing the flag requests another attempt. Report queued/unknown/rejected outcomes accurately, and leave actual inbox receipt, deployed email flows, OAuth, storage and payment checkout as manual tasks until verified. Follow the CLI help check above before using options that may not yet be published.
 
 ## Recover or remove a generated project
 
@@ -79,7 +81,7 @@ If initialization fails after the project directory exists, fix the reported pre
 tanstarter create my-app --resume
 ```
 
-Use deletion only when the user explicitly asks to remove the generated Cloudflare and GitHub resources:
+Use deletion only when the user explicitly asks to remove generated resources. It also removes recorded Waffo webhooks, deactivates products, and requests store deletion. Waffo signed requests use the API key environment: use the original Test key for test cleanup. Do not bypass store dependency errors by changing production status, canceling subscriptions, or refunding orders.
 
 ```bash
 tanstarter delete my-app

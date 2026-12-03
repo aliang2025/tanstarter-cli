@@ -1,8 +1,170 @@
-import { runCommand, runCommandAndEcho, runInherited } from './commands.js';
+import {
+  runCommand,
+  runCommandAndEcho,
+  runInherited,
+  runInheritedNonInteractive,
+} from './commands.js';
 import type { RuntimeConfig } from './types.js';
 
 export function cloudflareAuth(config: RuntimeConfig): void {
-  runInherited('pnpm', ['exec', 'wrangler', 'whoami'], config);
+  runInherited('pnpm', ['exec', 'cf', 'auth', 'whoami'], config);
+}
+
+export async function enableEmailSending(config: RuntimeConfig): Promise<void> {
+  if (!config.emailSending) return;
+  if (!config.domain)
+    throw new Error('Email Sending requires a custom domain.');
+  const zone = await requireEmailZone(config);
+  const domains = await cloudflareRequest<
+    Array<{ tag: string; name: string; enabled: boolean }>
+  >(config, 'GET', `/zones/${zone.id}/email/sending/subdomains`);
+  let sendingDomain = domains.result.find(
+    (domain) => domain.name === config.domain
+  );
+  if (sendingDomain && !sendingDomain.enabled) {
+    throw new Error(
+      `Email Sending is disabled for ${config.domain}; review it in Cloudflare before retrying.`
+    );
+  }
+  if (!sendingDomain) {
+    const result = runCommand(
+      'pnpm',
+      [
+        'exec',
+        'cf',
+        'email-sending',
+        'subdomains',
+        'create',
+        '--zone',
+        zone.id,
+        '--name',
+        config.domain,
+      ],
+      config
+    );
+    sendingDomain = JSON.parse(result.stdout) as {
+      tag: string;
+      name: string;
+      enabled: boolean;
+    };
+  }
+  if (!sendingDomain.tag)
+    throw new Error('Cloudflare did not return a sending subdomain tag.');
+  for (const action of ['fix', 'get', 'status']) {
+    runInherited(
+      'pnpm',
+      [
+        'exec',
+        'cf',
+        'email-sending',
+        'subdomains',
+        'dns',
+        action,
+        sendingDomain.tag,
+        '--zone',
+        zone.id,
+      ],
+      config
+    );
+  }
+}
+
+async function requireEmailZone(
+  config: RuntimeConfig
+): Promise<CloudflareZone> {
+  const zone = await findCloudflareZone(config, config.domain);
+  if (!zone)
+    throw new Error(`Cloudflare zone for ${config.domain} was not found.`);
+  return zone;
+}
+
+/** Optional final step: failures never abort project initialization. */
+export async function configureEmailForwarding(
+  config: RuntimeConfig
+): Promise<boolean> {
+  if (!config.emailForwardTo) return false;
+  try {
+    if (!config.domain)
+      throw new Error('--email-forward-to requires a custom domain.');
+    const zone = await requireEmailZone(config);
+    if (config.domain !== zone.name) {
+      throw new Error(
+        'Cloudflare catch-all forwarding requires the zone apex domain; subdomains only support individual address rules. No parent-domain routing was changed.'
+      );
+    }
+    const source = `*@${config.domain}`;
+    const { result: existing } = await cloudflareRequest<EmailRoutingRule>(
+      config,
+      'GET',
+      `/zones/${zone.id}/email/routing/rules/catch_all`
+    );
+    if (!existing || !Array.isArray(existing.actions) ||
+        !Array.isArray(existing.matchers) || typeof existing.enabled !== 'boolean') {
+      throw new Error('Could not inspect the existing catch-all rule.');
+    }
+    const sameDestination = existing.actions.length === 1 &&
+      existing.actions[0]?.type === 'forward' &&
+      existing.actions[0]?.value?.length === 1 &&
+      existing.actions[0]?.value?.[0] === config.emailForwardTo &&
+      existing.matchers.length === 1 && existing.matchers[0]?.type === 'all';
+    const inactiveDefault = !existing.enabled &&
+      existing.actions.length === 1 && existing.actions[0]?.type === 'drop';
+    if (!sameDestination && !inactiveDefault) {
+      throw new Error(
+        `A different catch-all rule already exists for ${config.domain}; review it in Cloudflare before retrying.`
+      );
+    }
+    const addresses = await listCloudflarePages<{ email: string; verified: string | null }>(
+      config,
+      `/accounts/${config.cloudflareAccountId}/email/routing/addresses`
+    );
+    if (!addresses.some((address) =>
+      address.email === config.emailForwardTo && Boolean(address.verified)
+    )) {
+      throw new Error('The destination is not verified in this Cloudflare account. Verify it in Cloudflare before retrying.');
+    }
+    // Omit --name: Cloudflare defaults to the zone apex and uses --name for subdomains.
+    runInherited(
+      'pnpm',
+      ['exec', 'cf', 'email-routing', 'enable', '--zone', zone.id],
+      config
+    );
+    if (!sameDestination || !existing.enabled) {
+      runInherited(
+        'pnpm',
+        [
+          'exec',
+          'cf',
+          'email-routing',
+          'rules',
+          'catch-all',
+          'update',
+          '--zone',
+          zone.id,
+          '--name',
+          'Catch-all forwarding',
+          '--enabled',
+          '--matchers',
+          JSON.stringify([{ type: 'all' }]),
+          '--actions',
+          JSON.stringify([{ type: 'forward', value: [config.emailForwardTo] }]),
+        ],
+        config
+      );
+    }
+    console.log(
+      `Catch-all forwarding configured: ${source} → ${config.emailForwardTo}. Existing address-specific rules take priority.`
+    );
+    return true;
+  } catch (error) {
+    console.warn(
+      `Optional email forwarding failed: ${error instanceof Error ? error.message : String(error)}`
+    );
+    console.warn(
+      'Project initialization is complete. Verify the destination email in Cloudflare and check Email Routing Rules Edit, Email Routing Settings Edit, Email Routing Addresses Read, Zone Read, and DNS Edit permissions. Then rerun create <project-name> --resume to retry.'
+    );
+    return false;
+  }
 }
 
 export function createD1(config: RuntimeConfig): RuntimeConfig {
@@ -10,22 +172,15 @@ export function createD1(config: RuntimeConfig): RuntimeConfig {
 
   const result = runCommand(
     'pnpm',
-    [
-      'exec',
-      'wrangler',
-      'd1',
-      'create',
-      config.d1DatabaseName,
-      '--update-config=false',
-    ],
+    ['exec', 'cf', 'd1', 'create', '--name', config.d1DatabaseName],
     config
   );
   const outputText = `${result.stdout}\n${result.stderr}`;
-  const databaseId = parseD1DatabaseId(outputText);
+  const databaseId = parseD1DatabaseId(result.stdout);
 
   if (!databaseId) {
     throw new Error(
-      `Could not parse D1 database_id from Wrangler output:\n${outputText}`
+      `Could not parse D1 database_id from Cloudflare CLI output:\n${outputText}`
     );
   }
 
@@ -35,15 +190,7 @@ export function createD1(config: RuntimeConfig): RuntimeConfig {
 export function createR2(config: RuntimeConfig): void {
   runInherited(
     'pnpm',
-    [
-      'exec',
-      'wrangler',
-      'r2',
-      'bucket',
-      'create',
-      config.r2BucketName,
-      '--update-config=false',
-    ],
+    ['exec', 'cf', 'r2', 'buckets', 'create', '--name', config.r2BucketName],
     config
   );
 }
@@ -55,46 +202,86 @@ export function createKV(config: RuntimeConfig): RuntimeConfig {
     'pnpm',
     [
       'exec',
-      'wrangler',
+      'cf',
       'kv',
-      'namespace',
+      'namespaces',
       'create',
+      '--title',
       config.kvNamespaceName,
-      '--update-config=false',
     ],
     config
   );
   const outputText = `${result.stdout}\n${result.stderr}`;
-  const namespaceId = parseKVNamespaceId(outputText);
+  const namespaceId = parseKVNamespaceId(result.stdout);
 
   if (!namespaceId) {
     throw new Error(
-      `Could not parse KV namespace id from Wrangler output:\n${outputText}`
+      `Could not parse KV namespace id from Cloudflare CLI output:\n${outputText}`
     );
   }
 
   return { ...config, kvNamespaceId: namespaceId };
 }
 
-export function deleteD1(config: RuntimeConfig): void {
-  runCommandAndEcho(
+export function applyD1Migrations(config: RuntimeConfig, local: boolean): void {
+  if (!config.d1DatabaseId)
+    throw new Error('D1 migrations require a database ID.');
+  runInheritedNonInteractive(
     'pnpm',
     [
       'exec',
-      'wrangler',
+      'cf',
       'd1',
-      'delete',
-      config.d1DatabaseName,
-      '--skip-confirmation',
+      'migrations',
+      'apply',
+      config.d1DatabaseId,
+      '--dir',
+      'src/db/migrations',
+      ...(local ? ['--local', '--persist-to', '.cloudflare/state'] : []),
     ],
     config
   );
 }
 
+function runDeletionCommand(args: string[], config: RuntimeConfig): void {
+  const result = runCommandAndEcho('pnpm', args, config);
+  if (/\baborted\b/i.test(`${result.stdout}\n${result.stderr}`)) {
+    throw new Error('Cloudflare CLI aborted deletion; the resource was not confirmed deleted.');
+  }
+}
+
+export function deleteD1(config: RuntimeConfig): void {
+  if (!config.d1DatabaseId) {
+    console.log('D1 database id is missing; skipping D1 deletion.');
+    return;
+  }
+  runDeletionCommand(
+    ['exec', 'cf', 'd1', 'delete', config.d1DatabaseId, '--force'],
+    config
+  );
+}
+
+/** Remove only this Worker's binding, even if a prior Worker deletion left it behind. */
+export async function deleteWorkerCustomDomain(config: RuntimeConfig): Promise<void> {
+  if (!config.domain) return;
+  const existing = await getWorkerCustomDomain(config, config.domain);
+  if (!existing) {
+    console.log(`Custom-domain binding already absent: ${config.domain}`);
+    return;
+  }
+  if (existing.service !== config.projectName) {
+    throw new Error(`Custom domain ${config.domain} now belongs to Worker ${existing.service}; it was not removed.`);
+  }
+  if (!existing.id) {
+    throw new Error(`Custom-domain binding ID is missing for ${config.domain}; cannot confirm deletion.`);
+  }
+  await cloudflareRequest(config, 'DELETE',
+    `/accounts/${encodeURIComponent(config.cloudflareAccountId)}/workers/domains/${encodeURIComponent(existing.id)}`);
+}
+
 export function deleteWorker(config: RuntimeConfig): void {
-  runCommandAndEcho(
-    'pnpm',
-    ['exec', 'wrangler', 'delete', config.projectName, '--force'],
+  runDeletionCommand(
+    ['exec', 'cf', 'workers', 'delete', config.projectName, '--force'],
     config
   );
 }
@@ -102,7 +289,7 @@ export function deleteWorker(config: RuntimeConfig): void {
 /**
  * Confirm that a custom hostname belongs to this Worker.
  *
- * Wrangler normally provisions the binding from `routes[].custom_domain`.
+ * Cloudflare CLI normally provisions the binding from `worker.domains`.
  * Keeping this API call in the resumable workflow makes the desired binding
  * explicit and lets a resume repair a binding that was not created during an
  * earlier deploy.
@@ -177,15 +364,13 @@ async function findCloudflareZone(
 ): Promise<CloudflareZone | undefined> {
   const params = new URLSearchParams({
     'account.id': config.cloudflareAccountId,
-    per_page: '1000',
   });
-  const response = await cloudflareRequest<CloudflareZone[]>(
+  const zones = await listCloudflarePages<CloudflareZone>(
     config,
-    'GET',
-    `/zones?${params.toString()}`
+    `/zones?${params}`
   );
 
-  return response.result
+  return zones
     .filter(
       (zone) => hostname === zone.name || hostname.endsWith(`.${zone.name}`)
     )
@@ -194,9 +379,8 @@ async function findCloudflareZone(
 
 export async function deleteR2(config: RuntimeConfig): Promise<void> {
   await emptyR2Bucket(config);
-  runCommandAndEcho(
-    'pnpm',
-    ['exec', 'wrangler', 'r2', 'bucket', 'delete', config.r2BucketName],
+  runDeletionCommand(
+    ['exec', 'cf', 'r2', 'buckets', 'delete', config.r2BucketName, '--force'],
     config
   );
 }
@@ -207,36 +391,39 @@ export function deleteKV(config: RuntimeConfig): void {
     return;
   }
 
-  runCommandAndEcho(
-    'pnpm',
+  runDeletionCommand(
     [
       'exec',
-      'wrangler',
+      'cf',
       'kv',
-      'namespace',
+      'namespaces',
       'delete',
-      '--namespace-id',
       config.kvNamespaceId,
-      '--skip-confirmation',
+      '--force',
     ],
     config
   );
 }
 
 export function parseD1DatabaseId(output: string): string | undefined {
-  const databaseIdMatch = output.match(
-    /database_id["'\s:=]+([0-9a-f]{8}-[0-9a-f-]{27})/i
-  );
-  if (databaseIdMatch) return databaseIdMatch[1];
-
-  return output.match(/[0-9a-f]{8}-[0-9a-f-]{27}/i)?.[0];
+  const uuid = parseResourceId(output, 'uuid');
+  return uuid && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(uuid)
+    ? uuid
+    : undefined;
 }
 
 export function parseKVNamespaceId(output: string): string | undefined {
-  const idMatch = output.match(/\bid["'\s:=]+([0-9a-f]{32})\b/i);
-  if (idMatch) return idMatch[1];
+  const id = parseResourceId(output, 'id');
+  return id && /^[0-9a-f]{32}$/i.test(id) ? id : undefined;
+}
 
-  return output.match(/\b[0-9a-f]{32}\b/i)?.[0];
+function parseResourceId(output: string, key: string): string | undefined {
+  try {
+    const result = JSON.parse(output) as Record<string, unknown>;
+    return typeof result[key] === 'string' ? result[key] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function emptyR2Bucket(config: RuntimeConfig): Promise<void> {
@@ -262,7 +449,9 @@ async function emptyR2Bucket(config: RuntimeConfig): Promise<void> {
   }
 }
 
-async function listR2Objects(config: RuntimeConfig): Promise<R2ObjectListResponse> {
+async function listR2Objects(
+  config: RuntimeConfig
+): Promise<R2ObjectListResponse> {
   const params = new URLSearchParams({ per_page: '1000' });
 
   const body = await cloudflareRequest<Array<{ key: string }>>(
@@ -281,11 +470,7 @@ async function deleteR2Object(
   config: RuntimeConfig,
   key: string
 ): Promise<void> {
-  await cloudflareRequest(
-    config,
-    'DELETE',
-    buildR2ObjectPath(config, key)
-  );
+  await cloudflareRequest(config, 'DELETE', buildR2ObjectPath(config, key));
 }
 
 export function buildR2ObjectsPath(config: RuntimeConfig): string {
@@ -339,9 +524,44 @@ interface R2ObjectListResponse {
   result: Array<{ key: string }>;
 }
 
+async function listCloudflarePages<T>(
+  config: RuntimeConfig,
+  resourcePath: string
+): Promise<T[]> {
+  const results: T[] = [];
+  const perPage = 50;
+  for (let page = 1; ; page++) {
+    const url = new URL(resourcePath, 'https://api.cloudflare.com');
+    url.searchParams.set('page', String(page));
+    url.searchParams.set('per_page', String(perPage));
+    const response = await cloudflareRequest<T[]>(
+      config,
+      'GET',
+      `${url.pathname}${url.search}`
+    );
+    results.push(...response.result);
+    const totalPages = response.result_info?.total_pages;
+    if (
+      response.result.length === 0 ||
+      (totalPages !== undefined
+        ? page >= totalPages
+        : response.result.length < perPage)
+    ) {
+      return results;
+    }
+  }
+}
+
+interface EmailRoutingRule {
+  enabled: boolean;
+  matchers: Array<{ type: string; field?: string; value?: string }>;
+  actions: Array<{ type: string; value?: string[] }>;
+}
+
 interface CloudflareApiResponse<T> {
   success: boolean;
   result: T;
+  result_info?: { total_pages?: number };
   errors?: Array<{ message: string }>;
 }
 
@@ -351,6 +571,7 @@ interface CloudflareZone {
 }
 
 interface CloudflareWorkerCustomDomain {
+  id?: string;
   hostname: string;
   service: string;
   enabled: boolean;

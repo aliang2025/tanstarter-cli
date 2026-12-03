@@ -12,10 +12,13 @@ import {
   buildR2ObjectPath,
   buildR2ObjectsPath,
   ensureWorkerCustomDomain,
+  enableEmailSending,
+  configureEmailForwarding,
   parseD1DatabaseId,
   parseKVNamespaceId,
 } from '../src/cloudflare.ts';
-import { runCommand, shellForPlatform } from '../src/commands.ts';
+import * as commands from '../src/commands.ts';
+import { runCommand } from '../src/commands.ts';
 import { createConfig } from '../src/config.ts';
 import { DEFAULT_TEMPLATE_URL } from '../src/constants.ts';
 import { ensureEnvFiles, formatEnvValue } from '../src/env.ts';
@@ -33,7 +36,8 @@ import {
   validateGithubRepo,
   validateSlug,
 } from '../src/validators.ts';
-import { stripJsonc, writeWranglerConfig } from '../src/wrangler-config.ts';
+import ts from 'typescript';
+import { writeCloudflareConfig } from '../src/cloudflare-config.ts';
 import {
   buildWaffoCanonicalRequest,
   buildWaffoWebhookUrl,
@@ -126,7 +130,7 @@ describe('parseArgs', () => {
 
     expect(options.command).toBe('create');
     expect(options.projectName).toBe('my-app');
-    expect(options.targetDir).toBe(`${process.cwd()}/my-app`);
+    expect(options.targetDir).toBe(path.resolve(process.cwd(), 'my-app'));
     expect(options.resume).toBe(false);
   });
 
@@ -148,7 +152,7 @@ describe('parseArgs', () => {
       resume: true,
       acceptDefaults: true,
     });
-    expect(options.targetDir).toBe(`${process.cwd()}/demo-app`);
+    expect(options.targetDir).toBe(path.resolve(process.cwd(), 'demo-app'));
   });
 
   it('parses the short accept-defaults flag', () => {
@@ -229,19 +233,15 @@ describe('validation helpers', () => {
   });
 });
 
-describe('wrangler output parsing', () => {
-  it('parses D1 database ids from JSON-like and plain output', () => {
-    const id = '12345678-1234-1234-1234-123456789abc';
-
-    expect(parseD1DatabaseId(`"database_id": "${id}"`)).toBe(id);
-    expect(parseD1DatabaseId(`Created database ${id}`)).toBe(id);
-  });
-
-  it('parses KV namespace ids from JSON-like and plain output', () => {
+describe('Cloudflare CLI output parsing', () => {
+  it('parses only the resource id from structured stdout', () => {
+    const uuid = '12345678-1234-1234-1234-123456789abc';
     const id = '0123456789abcdef0123456789abcdef';
-
-    expect(parseKVNamespaceId(`id = "${id}"`)).toBe(id);
-    expect(parseKVNamespaceId(`namespace ${id} created`)).toBe(id);
+    expect(parseD1DatabaseId(JSON.stringify({ uuid, name: 'demo' }))).toBe(uuid);
+    expect(parseKVNamespaceId(JSON.stringify({ id, title: 'demo' }))).toBe(id);
+    expect(parseD1DatabaseId(JSON.stringify({ name: uuid }))).toBeUndefined();
+    expect(parseKVNamespaceId(JSON.stringify({ title: id }))).toBeUndefined();
+    expect(parseD1DatabaseId('not JSON')).toBeUndefined();
   });
 });
 
@@ -312,21 +312,6 @@ describe('Cloudflare API helpers', () => {
 });
 
 describe('file content helpers', () => {
-  it('strips JSONC comments and trailing commas', () => {
-    const jsonc = `{
-      // comment
-      "name": "demo",
-      "nested": {
-        "enabled": true,
-      },
-    }`;
-
-    expect(JSON.parse(stripJsonc(jsonc))).toEqual({
-      name: 'demo',
-      nested: { enabled: true },
-    });
-  });
-
   it('quotes env values and escapes single quotes', () => {
     expect(formatEnvValue("that's fine")).toBe("'that\\'s fine'");
   });
@@ -367,79 +352,107 @@ describe('file content helpers', () => {
   });
 });
 
-describe('wrangler config writing', () => {
-  it('writes D1, R2, KV, and custom domain settings', () => {
+const TEMPLATE_CONFIG = `import { bindings, defineConfig } from 'cf/config';
+export const OPTIONAL_WORKER_ENV_KEYS = ['GOOGLE_CLIENT_ID'] as const;
+export default defineConfig({
+  worker: {
+    name: 'template',
+    // preserve compatibility and observability
+    compatibilityDate: '2026-07-04',
+    entrypoint: './src/server.ts',
+    observability: { logs: { enabled: true } },
+    domains: ['old.example.com'],
+    env: {
+      BETTER_AUTH_SECRET: bindings.secret(),
+      DB: bindings.d1({ name: 'template', id: 'old-db-id' }),
+      CACHE: bindings.kv({ id: 'old-kv-id' }),
+      BUCKET: bindings.r2({ name: 'template' }),
+    },
+  },
+});
+`;
+
+function evaluateConfig(content: string) {
+  const js = ts.transpileModule(content.replace(/import .* from 'cf\/config';/, ''), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const exports: Record<string, any> = {};
+  const bindings = {
+    d1: (value: object) => ({ type: 'd1', ...value }),
+    kv: (value: object) => ({ type: 'kv', ...value }),
+    r2: (value: object) => ({ type: 'r2', ...value }),
+    secret: () => ({ type: 'secret' }),
+  };
+  new Function('exports', 'bindings', 'defineConfig', js)(exports, bindings, (value: unknown) => value);
+  return exports;
+}
+
+describe('Cloudflare config writing', () => {
+  it('updates resources while preserving template exports, secrets, and worker settings', () => {
     const config = createTestConfig({ domain: 'app.example.com' });
-    fs.writeFileSync(
-      path.join(config.targetDir, 'wrangler.jsonc'),
-      `{
-        // existing template setting
-        "compatibility_date": "2026-07-04",
-      }`,
-      'utf8'
-    );
-
-    writeWranglerConfig(config);
-
-    const wranglerConfig = JSON.parse(
-      stripJsonc(fs.readFileSync(path.join(config.targetDir, 'wrangler.jsonc'), 'utf8'))
-    );
-
-    expect(wranglerConfig).toMatchObject({
-      compatibility_date: '2026-07-04',
+    const file = path.join(config.targetDir, 'cloudflare.config.ts');
+    fs.writeFileSync(file, TEMPLATE_CONFIG);
+    writeCloudflareConfig(config);
+    const content = fs.readFileSync(file, 'utf8');
+    const evaluated = evaluateConfig(content);
+    expect(evaluated.OPTIONAL_WORKER_ENV_KEYS).toEqual(['GOOGLE_CLIENT_ID']);
+    expect(evaluated.default.worker).toMatchObject({
       name: 'demo-app',
-      routes: [{ pattern: 'app.example.com', custom_domain: true }],
-      d1_databases: [
-        {
-          binding: 'DB',
-          database_name: 'demo-app-db',
-          database_id: 'database-id',
-          migrations_dir: './src/db/migrations',
-        },
-      ],
-      r2_buckets: [
-        {
-          binding: 'BUCKET',
-          bucket_name: 'demo-app-bucket',
-        },
-      ],
-      kv_namespaces: [
-        {
-          binding: 'CACHE',
-          id: '0123456789abcdef0123456789abcdef',
-        },
-      ],
+      compatibilityDate: '2026-07-04',
+      entrypoint: './src/server.ts',
+      observability: { logs: { enabled: true } },
+      domains: ['app.example.com'],
+      env: {
+        BETTER_AUTH_SECRET: { type: 'secret' },
+        DB: { type: 'd1', name: config.d1DatabaseName, id: config.d1DatabaseId },
+        CACHE: { type: 'kv', id: config.kvNamespaceId },
+        BUCKET: { type: 'r2', name: config.r2BucketName },
+      },
     });
+    expect(content).toContain('// preserve compatibility and observability');
+    writeCloudflareConfig(config);
+    expect(fs.readFileSync(file, 'utf8')).toBe(content);
   });
 
-  it('removes active routes and leaves commented guidance without a domain', () => {
+  it('disables template custom domains when no domain is selected', () => {
     const config = createTestConfig();
-    fs.writeFileSync(
-      path.join(config.targetDir, 'wrangler.jsonc'),
-      JSON.stringify({
-        routes: [{ pattern: 'old.example.com', custom_domain: true }],
-      }),
-      'utf8'
-    );
+    const file = path.join(config.targetDir, 'cloudflare.config.ts');
+    fs.writeFileSync(file, TEMPLATE_CONFIG);
+    writeCloudflareConfig(config);
+    expect(evaluateConfig(fs.readFileSync(file, 'utf8')).default.worker.domains).toEqual([]);
+  });
 
-    writeWranglerConfig(config);
+  it('adds missing properties without requiring trailing commas', () => {
+    const config = createTestConfig();
+    const file = path.join(config.targetDir, 'cloudflare.config.ts');
+    fs.writeFileSync(file, `import { bindings, defineConfig } from 'cf/config';
+export default defineConfig({ worker: { compatibilityDate: '2026-07-04', env: {} } });`);
+    writeCloudflareConfig(config);
+    expect(evaluateConfig(fs.readFileSync(file, 'utf8')).default.worker.env.DB.id).toBe(config.d1DatabaseId);
+  });
 
-    const content = fs.readFileSync(
-      path.join(config.targetDir, 'wrangler.jsonc'),
-      'utf8'
-    );
-    const wranglerConfig = JSON.parse(stripJsonc(content));
-
-    expect(wranglerConfig.routes).toBeUndefined();
-    expect(content).toContain('Custom domains are disabled by TanStarter CLI.');
+  it('rejects unsupported configs without overwriting the original', () => {
+    const config = createTestConfig();
+    const file = path.join(config.targetDir, 'cloudflare.config.ts');
+    const content = `export default defineConfig(() => ({ worker: {} }));`;
+    fs.writeFileSync(file, content);
+    expect(() => writeCloudflareConfig(config)).toThrow('Expected literal');
+    expect(fs.readFileSync(file, 'utf8')).toBe(content);
+    fs.unlinkSync(file);
+    expect(() => writeCloudflareConfig(config)).toThrow('cloudflare.config.ts is required');
   });
 });
 
 describe('command runner', () => {
-  it('uses the shell on Windows so .cmd shims can be resolved from PATH', () => {
-    expect(shellForPlatform('win32')).toBe(true);
-    expect(shellForPlatform('darwin')).toBe(false);
-    expect(shellForPlatform('linux')).toBe(false);
+  it('preserves shell metacharacters, quotes, and JSON as literal arguments', () => {
+    const values = ['you&calc.exe&x@example.com', '%PATH%', 'a|b', '$(whoami)', '"quoted"', JSON.stringify([{ value: ['you&x@example.com'] }])];
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const result = runCommand(process.execPath, ['-e', 'console.log(JSON.stringify(process.argv.slice(1)))', '--', ...values], createTestConfig());
+      expect(JSON.parse(result.stdout)).toEqual(values);
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('prints the command and injects Cloudflare environment variables', () => {
@@ -1239,5 +1252,149 @@ describe('deployment URL resolution', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(delays).toEqual([2_000]);
     vi.unstubAllGlobals();
+  });
+});
+
+
+describe('Email Sending onboarding', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function mockSending(existing: unknown[] = []) {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ success: true, result: [{ id: 'zone-id', name: 'example.com' }] }))
+      .mockResolvedValueOnce(Response.json({ success: true, result: existing })));
+    const run = vi.spyOn(commands, 'runInherited').mockImplementation(() => {});
+    const create = vi.spyOn(commands, 'runCommand').mockReturnValue({
+      stdout: JSON.stringify({ tag: 'sending-id', name: 'example.com', enabled: true }), stderr: '',
+    });
+    return { run, create };
+  }
+
+  it('skips onboarding unless explicitly selected', async () => {
+    const { run, create } = mockSending();
+    await enableEmailSending(createTestConfig({ domain: 'example.com' }));
+    expect(run).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('creates a sending domain then configures DNS using its tag and zone ID', async () => {
+    const { run, create } = mockSending();
+    const config = createTestConfig({ domain: 'example.com', emailSending: true });
+    await enableEmailSending(config);
+    expect(create.mock.calls[0]?.[1]).toEqual([
+      'exec', 'cf', 'email-sending', 'subdomains', 'create', '--zone', 'zone-id', '--name', 'example.com',
+    ]);
+    expect(run.mock.calls.map((call) => call[1])).toEqual(['fix', 'get', 'status'].map((action) => [
+      'exec', 'cf', 'email-sending', 'subdomains', 'dns', action, 'sending-id', '--zone', 'zone-id',
+    ]));
+  });
+
+  it('reuses an existing sending domain on resume', async () => {
+    const { run, create } = mockSending([{ tag: 'existing-id', name: 'app.example.com', enabled: true }]);
+    await enableEmailSending(createTestConfig({ domain: 'app.example.com', emailSending: true }));
+    expect(create).not.toHaveBeenCalled();
+    expect(run.mock.calls[0]?.[1]).toContain('existing-id');
+    expect(run.mock.calls[0]?.[1]).toContain('zone-id');
+  });
+
+  it('requires a domain and propagates failures for resume', async () => {
+    const { run } = mockSending();
+    await expect(enableEmailSending(createTestConfig({ emailSending: true }))).rejects.toThrow('requires a custom domain');
+    run.mockImplementation(() => { throw new Error('permission denied'); });
+    await expect(enableEmailSending(createTestConfig({ domain: 'example.com', emailSending: true }))).rejects.toThrow('permission denied');
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it('parses the non-interactive opt-in flag', () => {
+    expect(parseArgs(['create', 'demo-app', '--domain', 'example.com', '--email-sending']))
+      .toMatchObject({ domain: 'example.com', emailSending: true });
+  });
+});
+
+
+describe('optional final email forwarding', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function mockRouting(
+    rule = { enabled: false, matchers: [{ type: 'all' }], actions: [{ type: 'drop', value: [] as string[] }] },
+    addresses = [{ email: 'you@gmail.com', verified: '2026-01-01T00:00:00Z' as string | null }]
+  ) {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ success: true, result: [{ id: 'zone-id', name: 'example.com' }] }))
+      .mockResolvedValueOnce(Response.json({ success: true, result: rule }))
+      .mockResolvedValueOnce(Response.json({ success: true, result: addresses }));
+    vi.stubGlobal('fetch', fetchMock);
+    const run = vi.spyOn(commands, 'runInherited').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    return run;
+  }
+
+  it('configures domain catch-all to a verified destination', async () => {
+    const run = mockRouting();
+    expect(await configureEmailForwarding(createTestConfig({ domain: 'example.com', emailForwardTo: 'you@gmail.com' }))).toBe(true);
+    const args = run.mock.calls[1]![1];
+    expect(args.slice(0, 6)).toEqual(['exec', 'cf', 'email-routing', 'rules', 'catch-all', 'update']);
+    expect(JSON.parse(args[args.indexOf('--matchers') + 1]!)).toEqual([{ type: 'all' }]);
+    expect(JSON.parse(args[args.indexOf('--actions') + 1]!)).toEqual([{ type: 'forward', value: ['you@gmail.com'] }]);
+    expect(run.mock.calls[0]?.[1]).toEqual(['exec', 'cf', 'email-routing', 'enable', '--zone', 'zone-id']);
+  });
+
+  it('reuses an identical enabled catch-all on retry', async () => {
+    const run = mockRouting({ enabled: true, matchers: [{ type: 'all' }], actions: [{ type: 'forward', value: ['you@gmail.com'] }] });
+    expect(await configureEmailForwarding(createTestConfig({ domain: 'example.com', emailForwardTo: 'you@gmail.com' }))).toBe(true);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks verification before changing DNS', async () => {
+    const run = mockRouting(undefined, [{ email: 'you@gmail.com', verified: null }]);
+    expect(await configureEmailForwarding(createTestConfig({ domain: 'example.com', emailForwardTo: 'you@gmail.com' }))).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('destination is not verified'));
+  });
+
+  it.each([true, false])('preserves a conflicting catch-all (enabled: %s)', async (enabled) => {
+    const run = mockRouting({ enabled, matchers: [{ type: 'all' }], actions: [{ type: 'forward', value: ['other@gmail.com'] }] });
+    expect(await configureEmailForwarding(createTestConfig({ domain: 'example.com', emailForwardTo: 'you@gmail.com' }))).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('warns rather than throws without a domain', async () => {
+    const run = mockRouting();
+    expect(await configureEmailForwarding(createTestConfig({ emailForwardTo: 'you@gmail.com' }))).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('rejects subdomain catch-all before changing the parent zone', async () => {
+    const run = mockRouting();
+    expect(await configureEmailForwarding(createTestConfig({ domain: 'app.example.com', emailForwardTo: 'you@gmail.com' }))).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('zone apex domain'));
+  });
+
+  it('checks later pages of verified addresses', async () => {
+    const run = mockRouting();
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockReset()
+      .mockResolvedValueOnce(Response.json({ success: true, result: [{ id: 'zone-id', name: 'example.com' }] }))
+      .mockResolvedValueOnce(Response.json({ success: true, result: { enabled: false, matchers: [{ type: 'all' }], actions: [{ type: 'drop' }] } }))
+      .mockResolvedValueOnce(Response.json({ success: true, result: [{ email: 'other@gmail.com', verified: null }], result_info: { total_pages: 2 } }))
+      .mockResolvedValueOnce(Response.json({ success: true, result: [{ email: 'you@gmail.com', verified: '2026-01-01T00:00:00Z' }], result_info: { total_pages: 2 } }));
+    expect(await configureEmailForwarding(createTestConfig({ domain: 'example.com', emailForwardTo: 'you@gmail.com' }))).toBe(true);
+    expect(String(fetchMock.mock.calls[3]?.[0])).toContain('page=2');
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts both forwarding flag forms and rejects malformed addresses', () => {
+    expect(parseArgs(['create', 'demo-app', '--email-forward-to', 'you@gmail.com']).emailForwardTo).toBe('you@gmail.com');
+    expect(parseArgs(['create', 'demo-app', '--email-forward-to=you@gmail.com']).emailForwardTo).toBe('you@gmail.com');
+    expect(() => parseArgs(['create', 'demo-app', '--email-forward-to=invalid'])).toThrow('email address');
   });
 });
